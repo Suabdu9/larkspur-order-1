@@ -30,7 +30,7 @@ from products.generic import guards, molds
 
 FREE_TEXT_KEYS = ("message", "text", "body", "subject", "description", "note", "comment")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
-MAX_READS_PER_ROUND = 4
+MAX_READS_PER_ROUND = 6
 
 DECIDE_PROMPT = """You are the decision step of {client}'s app. You handle one request at a time, exactly as \
 the MOLD (the client's rules, as their people and documents gave them) says. You are precise with money.
@@ -52,6 +52,12 @@ and set the status for a person.
 action, as the mold says.
 - If you need a record you don't have (for example a customer's return history), return \
 "need_reads" with read tool calls and no actions; you will get the results and decide again.
+- If an action needs an id no record contains (e.g. a subscription id), FIND it with need_reads before \
+giving up: search tools, or lookups with ids built from the pattern of the ids you have (records here \
+often share a number: ticket XX-36, order XXO-36, subscription XXS-36). Try several in one round. Only an \
+id a read returned may be used in an action.
+- Before an action that changes what a customer receives (a meal swap, a box change), check what their \
+records say about restrictions such as allergens.
 - Replies follow the MOLD reply style. Every reply names the rule ids it rests on.
 - End with a status action when a status tool exists.
 
@@ -159,8 +165,12 @@ async def gather(world, payload, tools, live=True):
             for tool in by_param.get(param, []):
                 if (tool, value) in seen:
                     continue
-                if not (tool.endswith("_get") or "_get_" in tool or tool.startswith("get_")):
-                    continue  # follow only direct lookups automatically; searches are the model's call
+                direct = tool.endswith("_get") or "_get_" in tool or tool.startswith("get_")
+                keyed = param.endswith("_id") or param in ("customer", "customer_id", "account", "email")
+                if not (direct or keyed):
+                    continue  # free-text searches (query=...) stay the model's call
+                # e.g. orders_search(customer=...) finds a customer's subscriptions:
+                # without it, every skip/pause on Larkspur lacked a subscription id
                 seen.add((tool, value))
                 res = await _read(world, tool, {param: value}, live)
                 facts[f"{tool}({param}={value})"] = res
@@ -175,6 +185,17 @@ async def gather(world, payload, tools, live=True):
 
 
 _SCHEMA_CACHE = {}
+_SLOTS = None
+
+
+def _decide_slots():
+    """At most N decision calls in flight: a burst of tickets on a rate-limited
+    key otherwise gets 429 on every model at once (ledger, Larkspur attempt 1)."""
+    global _SLOTS
+    if _SLOTS is None:
+        import os
+        _SLOTS = asyncio.Semaphore(int(os.environ.get("HARNESS_DECIDE_CONCURRENCY", "3")))
+    return _SLOTS
 
 
 async def service_schemas(world, live=True):
@@ -192,9 +213,13 @@ async def service_schemas(world, live=True):
 
 
 def subject_of(payload, request_id):
-    for k, v in (payload or {}).items():
-        if k.endswith("_id") and isinstance(v, str) and v.strip():
-            return v
+    """What this request is about, for exactly-once keys and same-answer memory.
+    A ticket id names one request; an order id can carry several different
+    requests (a skip, then an address change), so it is used only if nothing
+    more specific is there."""
+    ids = {k: v for k, v in (payload or {}).items() if k.endswith("_id") and isinstance(v, str) and v.strip()}
+    for k in sorted(ids, key=lambda k: (0 if "ticket" in k else 1 if k not in ("order_id", "customer_id") else 2, k)):
+        return ids[k]
     return request_id
 
 
@@ -230,8 +255,9 @@ async def decide(world, mold, facts, payload, kind, tools, virtual_now, product_
                 f"RECORDS:\n{json.dumps(_quote_free_text(facts), indent=1, default=str)[:14000]}\n\n"
                 f"DERIVED BY CODE:\n{json.dumps(derive(facts, virtual_now), indent=1)}")
         # off the event loop: a slow or retrying model call must not stall other deliveries
-        plan = await asyncio.to_thread(chat_json, system, user, role="decide", product_id=product_id,
-                                       stage="deliver.decide")
+        async with _decide_slots():
+            plan = await asyncio.to_thread(chat_json, system, user, role="decide", product_id=product_id,
+                                           stage="deliver.decide")
         reads = [r for r in (plan.get("need_reads") or []) if isinstance(r, dict)
                  and r.get("tool") in tools["reads"]][:MAX_READS_PER_ROUND]
         if not reads or _round == 2:
@@ -256,6 +282,10 @@ def _person_tools(tools):
     note = next((n for n in tools["writes"] if n.endswith("_note")), None)
     status_tool, statuses = guards.status_enum({**tools["writes"]})
     person_status = next((s for s in statuses if "person" in s or "human" in s or "escalat" in s), None)
+    if person_status is None:
+        # e.g. Larkspur: open|pending|solved|closed. "pending" keeps it out of the
+        # solved queue; the note (or team post) says a person must act.
+        person_status = next((s for s in statuses if s in ("pending", "on_hold", "open")), None)
     return note, status_tool, person_status
 
 
@@ -309,6 +339,8 @@ async def _handle(world, payload, virtual_now, kind, product_id, request_id, ver
     moved = [a for a in after if a.get("tool") in tools["money"]
              and (a.get("tool"), json.dumps(a.get("args"), sort_keys=True)) not in main_money]
     approved, held, violations = guards.check_plan(plan, facts, schemas, mold, product_id, subject_id)
+    _trace(product_id, subject_id, request_id, virtual_now, version["version"], facts, plan, approved, held,
+           violations)
     if moved and not violations:
         force = dict(mold, approval=dict(mold.get("approval") or {}, threshold_cents=-1))
         _, held_more, v_more = guards.check_plan({"actions": moved}, facts, schemas, force, product_id, subject_id)
@@ -369,6 +401,23 @@ async def _handle(world, payload, virtual_now, kind, product_id, request_id, ver
     ledger.record(product_id, "deliver", seconds=time.time() - t0, outcome=plan.get("outcome") or "act",
                   notes=f"{subject_id}: {summary}"[:300])
     return status, summary
+
+
+TRACE_DIR = __import__("pathlib").Path(__file__).resolve().parents[2] / "data" / "traces"
+
+
+def _trace(product_id, subject_id, request_id, virtual_now, version, facts, plan, approved, held, violations):
+    """Everything a decision rested on, kept after the run's tokens expire:
+    the records read, the plan, and what the guards let through."""
+    try:
+        d = TRACE_DIR / re.sub(r"[^A-Za-z0-9._-]", "_", product_id)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / (re.sub(r"[^A-Za-z0-9._-]", "_", f"{subject_id}__{request_id}") + ".json")).write_text(json.dumps(
+            {"subject": subject_id, "request_id": request_id, "virtual_now": virtual_now, "mold_version": version,
+             "facts": facts, "plan": plan, "approved": approved, "held": held, "violations": violations},
+            indent=1, default=str))
+    except OSError:
+        pass
 
 
 def held_actions(held):

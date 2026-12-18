@@ -97,9 +97,51 @@ def _iter_dicts(x):
             yield from _iter_dicts(v)
 
 
+ORDER_PAID_KEYS = ("amount_paid", "paid", "total_paid", "charged", "total", "amount", "price_paid")
+ORDER_DONE_KEYS = ("refunded", "credited", "refunded_total", "credited_total", "refunded_amount",
+                   "already_refunded", "amount_refunded")
+
+
+def order_remaining(facts, order_id):
+    """Cents still refundable on a whole order, for money tools that take no
+    line: what the payment/order records say was paid, less refunds and credit
+    already given (fields or lists of refunds/credits). None if unreadable."""
+    best = None
+    for obj in _iter_dicts(facts):
+        if str(obj.get("order_id") or obj.get("id")) != str(order_id):
+            continue
+        rem = obj.get("remaining")
+        if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+            best = int(rem) if best is None else min(best, int(rem))
+            continue
+        paid = next((obj[k] for k in ORDER_PAID_KEYS if isinstance(obj.get(k), (int, float))
+                     and not isinstance(obj.get(k), bool)), None)
+        if paid is None:
+            lines = obj.get("lines") or obj.get("items") or obj.get("line_items") or obj.get("meals")
+            vals = lines.values() if isinstance(lines, dict) else (lines or [])
+            prices = [next((ln[p] for p in PAID_KEYS if isinstance(ln.get(p), (int, float))), None)
+                      for ln in vals if isinstance(ln, dict)]
+            if prices and all(x is not None for x in prices):
+                paid = sum(prices)
+        if paid is None:
+            continue
+        done = sum(obj[k] for k in ORDER_DONE_KEYS if isinstance(obj.get(k), (int, float))
+                   and not isinstance(obj.get(k), bool))
+        for lk in ("refunds", "credits"):
+            for r in obj.get(lk) or []:
+                if isinstance(r, dict) and isinstance(r.get("amount"), (int, float)):
+                    done += r["amount"]
+        left = int(paid) - int(done)
+        best = left if best is None else min(best, left)
+    return best
+
+
 def line_remaining(facts, order_id, line_id):
     """Cents still refundable on one order line, from the order record:
-    paid - already refunded. None if the line can't be found or has no price."""
+    paid - already refunded. None if the line can't be found or has no price.
+    With no line (order-level money tools), the whole order's remainder."""
+    if line_id is None:
+        return order_remaining(facts, order_id)
     for obj in _iter_dicts(facts):
         if str(obj.get("order_id") or obj.get("id")) != str(order_id):
             continue
@@ -195,7 +237,9 @@ def check_plan(plan, facts, schemas, mold, product_id, subject_id):
                 continue
             if amt_key:
                 order_id, line_id = args.get("order_id"), args.get("line_id")
-                left = line_remaining(facts, order_id, line_id) if order_id and line_id else None
+                takes_line = "line_id" in allowed
+                left = (line_remaining(facts, order_id, line_id if takes_line else None)
+                        if order_id and (line_id or not takes_line) else None)
                 if left is None:
                     violations.append(f"action {i}: {tool} - can't read what is left to refund on "
                                       f"{order_id}/{line_id}, so the cap can't be checked")
